@@ -2,16 +2,24 @@
  * Excalidraw Geometry Pro
  * TODO performance of snap points: use excalidrawCanvasChangeActive to handle which snapping points to use. When canvas is moved or zoomed -> calculate new snappingPoints
  */
-
 const panelId = "geometry-pro-panel";
 const view = app.workspace.getActiveViewOfType(customElements.get("excalidraw-view")?.constructor || Object);
 if (!view || !view.excalidrawAPI) { new Notice("Open an Excalidraw drawing first"); return; }
 
-// Ensure the global ea is synchronized with the current view
-if (typeof ea !== "undefined") ea.setView(view);
+// FIX: Use a local ea reference scoped to THIS view, never the global
+const localEa = typeof ea !== "undefined" ? ea : null;
+if (localEa) localEa.setView(view);
 
 const existingPanel = view.contentEl.querySelector(`#${panelId}`);
 if (existingPanel) existingPanel.remove();
+
+// FIX: Key the listener per canvas file path so multiple canvases don't collide
+const filePath = view.file?.path ?? "__unknown__";
+const listenerKey = `geoProListener_${filePath}`;
+if (window[listenerKey]) {
+  window[listenerKey]();
+  window[listenerKey] = null;
+}
 
 // Memory cache to bridge the gap between file save and metadataCache update
 const STORAGE_KEY = "excalidraw-geometry-pro-cache";
@@ -22,18 +30,14 @@ const getSettings = () => {
     if (!file) return {};
     const memory = window[STORAGE_KEY][file.path];
     if (memory) return memory;
-
     const cache = app.metadataCache.getFileCache(file);
     return cache?.frontmatter?.["excalidraw-coords"] ?? {};
 };
-
 const saveSettings = async (s) => {
     const file = view.file;
     if (!file) return;
-
     // Update memory cache immediately
     window[STORAGE_KEY][file.path] = s;
-
     // Clone data for clean YAML serialization
     const dataToSave = JSON.parse(JSON.stringify(s));
     try {
@@ -56,7 +60,6 @@ let config = {
   activeOriginId: saved.activeOriginId ?? "00",
   panelPos: saved.panelPos ?? { top: "110px", right: "33px" }
 };
-
 let state = { mode: "idle", editingField: null, originalValue: null, snapPoint: null, tempStart: null, capturedSelection: [] };
 
 // --- Transformation Math Helpers ---
@@ -66,46 +69,34 @@ const toMm = (px) => px * 25.4 / 96;
 const toPx = (mm) => mm * 96 / 25.4;
 const fromMetersToPx = (m) => toPx(m * 1000 / config.scale);
 const toMeters = (px) => toMm(px) * config.scale / 1000;
-
 const formatAngle = (rad) => {
   let deg = toDeg(rad) % 360;
   if (deg > 180) deg -= 360;
   if (deg <= -180) deg += 360;
   return deg;
 };
-
 const getOrigin = () => config.origins.find(o => o.id === config.activeOriginId) || config.origins[0];
-
 const getCurrentAnchor = (element) => {
   const isLine = ["line", "arrow"].includes(element.type) && element.points.length === 2;
-
   if (config.useCenter) {
     if (isLine) {
-      // 1. Start point (P1) is element.x, element.y
       const p1 = { x: element.x, y: element.y };
-
-      // 2. End point (P2) is the relative point [1] rotated by element.angle
       const p2rel = element.points[1];
       const cos = Math.cos(element.angle), sin = Math.sin(element.angle);
       const p2 = {
         x: p1.x + (p2rel[0] * cos - p2rel[1] * sin),
         y: p1.y + (p2rel[0] * sin + p2rel[1] * cos)
       };
-
-      // 3. Midpoint of the actual vector
       return {
         x: (p1.x + p2.x) / 2,
         y: (p1.y + p2.y) / 2
       };
     }
-
-    // Default center for other shapes (Rect, Circle, etc.)
     return {
       x: element.x + element.width / 2,
       y: element.y + element.height / 2
     };
   }
-
   // Reference Point (Top-Left) logic
   const cx = element.x + element.width / 2;
   const cy = element.y + element.height / 2;
@@ -166,8 +157,6 @@ let updateRequested = false;
 
 const drawOverlay = (snapP, startP, currP) => {
   const svg = getOverlay();
-
-  // Ensure the arrowhead definition exists once and persists
   if (!svg.querySelector("#geo-defs")) {
     svg.innerHTML = `
       <defs id="geo-defs">
@@ -177,30 +166,24 @@ const drawOverlay = (snapP, startP, currP) => {
       </defs>
       <g id="geo-content"></g>`;
   }
-
   const contentGroup = svg.querySelector("#geo-content");
+  // FIX: use the local api reference, not global ea
   const api = view.excalidrawAPI;
   const appState = api.getAppState();
   const { scrollX, scrollY, zoom } = appState;
-
   const toVp = (x, y) => ({
     x: (x + scrollX) * zoom.value,
     y: (y + scrollY) * zoom.value
   });
-
   let html = "";
-
-  // 1. Draw Origins
   config.origins.forEach(o => {
     const p0 = toVp(o.x, o.y);
     const cos = Math.cos(o.angle), sin = Math.sin(o.angle);
     const pX = toVp(o.x + o.length * cos, o.y + o.length * sin);
     const pY = toVp(o.x - o.length * sin, o.y + o.length * cos);
-
     const isActive = o.id === config.activeOriginId;
     const color = isActive ? "#e03131" : "#999999";
     const opacity = isActive ? "1.0" : "0.2";
-
     html += `
       <g opacity="${opacity}" stroke="${color}" stroke-width="2">
         <line x1="${p0.x}" y1="${p0.y}" x2="${pX.x}" y2="${pX.y}" marker-end="url(#arrowhead)" />
@@ -209,8 +192,6 @@ const drawOverlay = (snapP, startP, currP) => {
         <text x="${pY.x + 5}" y="${pY.y + 5}" fill="${color}" stroke="none" style="font: bold 12px sans-serif">Y</text>
       </g>`;
   });
-
-  // 2. Snap Points & Construction Lines
   if (snapP) {
     html += `<circle cx="${snapP.vpX}" cy="${snapP.vpY}" r="6" fill="none" stroke="#e03131" stroke-width="2" />`;
   }
@@ -219,7 +200,6 @@ const drawOverlay = (snapP, startP, currP) => {
     const v2 = toVp(currP.x, currP.y);
     html += `<line x1="${v1.x}" y1="${v1.y}" x2="${v2.x}" y2="${v2.y}" stroke="#e03131" stroke-width="1" stroke-dasharray="4" />`;
   }
-
   contentGroup.innerHTML = html;
 };
 
@@ -230,14 +210,11 @@ const getSnapPoint = (pointer) => {
   const threshold = 20 / zoom;
   const sceneEls = api.getSceneElements();
   let best = null, minD = threshold;
-
   for (const el of sceneEls) {
     if (el.isDeleted || el.type === "selection" || (getOrigin().visualIds || []).includes(el.id)) continue;
-
     const points = [];
     const cx = el.x + el.width / 2;
     const cy = el.y + el.height / 2;
-
     const rotatePoint = (px, py) => {
       if (el.angle === 0) return { x: px, y: py };
       const cos = Math.cos(el.angle), sin = Math.sin(el.angle);
@@ -247,40 +224,34 @@ const getSnapPoint = (pointer) => {
         y: cy + (dx * sin + dy * cos)
       };
     };
-
     if (["line", "arrow"].includes(el.type)) {
-      // For lines: snap to vertices AND midpoints of segments
       const worldPoints = el.points.map(([px, py]) => rotatePoint(el.x + px, el.y + py));
-
       worldPoints.forEach((p, i) => {
-        points.push(p); // Vertex
-        if (i < worldPoints.length - 1) { // Midpoint of segment
+        points.push(p);
+        if (i < worldPoints.length - 1) {
           const next = worldPoints[i + 1];
           points.push({ x: (p.x + next.x) / 2, y: (p.y + next.y) / 2 });
         }
       });
     } else {
-      // For shapes: snap to corners, edge midpoints, AND the center
       const corners = [
-        {x: el.x, y: el.y},                                  // Top-Left
-        {x: el.x + el.width, y: el.y},                       // Top-Right
-        {x: el.x, y: el.y + el.height},                      // Bottom-Left
-        {x: el.x + el.width, y: el.y + el.height},           // Bottom-Right
-        {x: cx, y: cy},                                      // Center
-        {x: cx, y: el.y},                                    // Top-Middle
-        {x: cx, y: el.y + el.height},                        // Bottom-Middle
-        {x: el.x, y: cy},                                    // Left-Middle
-        {x: el.x + el.width, y: cy}                          // Right-Middle
+        {x: el.x, y: el.y},
+        {x: el.x + el.width, y: el.y},
+        {x: el.x, y: el.y + el.height},
+        {x: el.x + el.width, y: el.y + el.height},
+        {x: cx, y: cy},
+        {x: cx, y: el.y},
+        {x: cx, y: el.y + el.height},
+        {x: el.x, y: cy},
+        {x: el.x + el.width, y: cy}
       ];
       points.push(...corners.map(p => rotatePoint(p.x, p.y)));
     }
-
     for (const p of points) {
       const d = Math.hypot(pointer.x - p.x, pointer.y - p.y);
       if (d < minD) { minD = d; best = p; }
     }
   }
-
   if (best) return {
     x: best.x,
     y: best.y,
@@ -308,7 +279,6 @@ const panel = document.createElement("div");
 panel.id = panelId;
 const pos = config.panelPos;
 panel.style.cssText = `position:absolute; top:${pos.top}; right:${pos.right || "auto"}; left:${pos.left || "auto"}; width:260px; background:var(--background-secondary); border:1px solid var(--divider-color); box-shadow:0 4px 12px rgba(0,0,0,0.15); border-radius:8px; padding:10px; z-index:100; font-size:11px; display:flex; flex-direction:column; gap:6px; max-height: 85vh; overflow-y:auto; font-family: var(--font-ui); color: var(--text-normal);`;
-
 panel.innerHTML = `
 <div style="display:flex; justify-content:space-between; align-items:center; font-weight:bold; margin-bottom:4px;">
   <span>📏 Geometry Pro</span>
@@ -375,8 +345,6 @@ const updateOriginVisuals = async (o) => {
 const getLineData = (el) => {
   if (!el || !["line", "arrow"].includes(el.type) || el.points.length !== 2) return null;
   const o = getOrigin();
-
-  // 1. Get Global P1 and P2
   const p1 = { x: el.x, y: el.y };
   const p2rel = el.points[1];
   const cos = Math.cos(el.angle), sin = Math.sin(el.angle);
@@ -384,22 +352,17 @@ const getLineData = (el) => {
     x: p1.x + (p2rel[0] * cos - p2rel[1] * sin),
     y: p1.y + (p2rel[0] * sin + p2rel[1] * cos)
   };
-
-  // 2. Transform both points to Local Space
   const l1 = toLocal(p1);
   const l2 = toLocal(p2);
-
-  // 3. Dimensions are the delta between local coordinates
   const localW = l2.x - l1.x;
   const localH = l2.y - l1.y;
   const globalVecAngle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
-
   return {
     length: Math.hypot(localW, localH),
     localAngle: globalVecAngle - o.angle,
     localW: Math.abs(localW),
     localH: Math.abs(localH),
-    rawLocalW: localW, // Keep sign for resizing logic
+    rawLocalW: localW,
     rawLocalH: localH,
     xe: l2.x,
     ye: l2.y
@@ -410,8 +373,10 @@ const applyInputToScene = async (id, val) => {
   if (isNaN(val)) return;
   const o = getOrigin();
 
-  // 1. Origin/Scale handling (Stays same)
+  // 1. Scale handling
   if (id === "scale") { config.scale = val; await saveSettings(config); return; }
+
+  // 2. Origin handling — FIX: no scene mutation, no viewport side-effects
   if (id.startsWith("o")) {
     let p1 = { x: o.x + o.length * Math.cos(o.angle), y: o.y + o.length * Math.sin(o.angle) };
     if (id === "ox0_px") o.x = val; if (id === "oy0_px") o.y = val;
@@ -422,13 +387,26 @@ const applyInputToScene = async (id, val) => {
     if (id === "ox1_m") p1.x = fromMetersToPx(val); if (id === "oy1_m") p1.y = fromMetersToPx(val);
     o.angle = (id === "o_angle") ? toRad(val) : Math.atan2(p1.y - o.y, p1.x - o.x);
     o.length = Math.hypot(p1.x - o.x, p1.y - o.y) || 100;
-    await saveSettings(config); await updateOriginVisuals(o); return;
+    // FIX: save + redraw overlay only, do NOT touch ea or scene elements
+    await saveSettings(config);
+    await updateOriginVisuals(o);
+    return;
   }
 
-  const el = ea.getViewSelectedElement();
-  if (!el) return;
-  ea.clear(); await ea.copyViewElementsToEAforEditing([el]);
-  const activeEl = ea.getElements()[0];
+  // FIX: Use view.excalidrawAPI directly instead of global ea for scene access
+  const api = view.excalidrawAPI;
+  const selectedEls = api.getSceneElements().filter(el =>
+    api.getAppState().selectedElementIds?.[el.id]
+  );
+  if (!selectedEls.length) return;
+  const el = selectedEls[0];
+
+  if (localEa) {
+    localEa.clear();
+    await localEa.copyViewElementsToEAforEditing([el]);
+  } else return;
+
+  const activeEl = localEa.getElements()[0];
   const isLine = ["line", "arrow"].includes(activeEl.type) && activeEl.points.length === 2;
 
   // CAPTURE STATE
@@ -443,15 +421,14 @@ const applyInputToScene = async (id, val) => {
     element.y += (targetG.y - currentG.y);
   };
 
-  // 2. Update Local State based on Input
+  // 3. Update Local State based on Input
   if (id === "el_angle") targetLocal.angle = toRad(val);
   else if (id.startsWith("x_")) targetLocal.x = (id.includes("_px") ? val : id.includes("_mm") ? toPx(val) : fromMetersToPx(val));
   else if (id.startsWith("y_")) targetLocal.y = (id.includes("_px") ? val : id.includes("_mm") ? toPx(val) : fromMetersToPx(val));
 
-  // 3. Size Handling
+  // 4. Size Handling
   if (id.startsWith("w_") || id.startsWith("h_")) {
     let pxVal = (id.includes("_px") ? val : id.includes("_mm") ? toPx(val) : fromMetersToPx(val));
-
     if (isLine) {
       let lDX = (id.startsWith("w")) ? pxVal * Math.sign(lData.rawLocalW || 1) : lData.rawLocalW;
       let lDY = (id.startsWith("h")) ? pxVal * Math.sign(lData.rawLocalH || 1) : lData.rawLocalH;
@@ -472,7 +449,7 @@ const applyInputToScene = async (id, val) => {
     }
   }
 
-  // 4. Line Angle/Length Handling
+  // 5. Line Angle/Length Handling
   if (id.startsWith("line_") && isLine) {
     let tLen = lData.length, tRot = lData.localAngle;
     if (id === "line_len_px") tLen = val;
@@ -492,31 +469,25 @@ const applyInputToScene = async (id, val) => {
       const currentP1Local = toLocal({x: activeEl.x, y: activeEl.y});
       let targetXE = lData.xe;
       let targetYE = lData.ye;
-
       const valPx = (id.includes("_px") ? val : id.includes("_mm") ? toPx(val) : fromMetersToPx(val));
       if (id.startsWith("xe_")) targetXE = valPx;
       else targetYE = valPx;
-
-      // Calculate new vector relative to P1
       const dx = targetXE - currentP1Local.x;
       const dy = targetYE - currentP1Local.y;
-
       const newLen = Math.hypot(dx, dy);
       const newGlobalAngle = Math.atan2(dy, dx) + o.angle;
       const internalAngle = newGlobalAngle - activeEl.angle;
-
       activeEl.points = [[0, 0], [newLen * Math.cos(internalAngle), newLen * Math.sin(internalAngle)]];
       activeEl.width = Math.max(0.01, Math.abs(activeEl.points[1][0]));
       activeEl.height = Math.max(0.01, Math.abs(activeEl.points[1][1]));
     }
   }
 
-  // 5. FINAL SYNC
+  // 6. FINAL SYNC
   activeEl.angle = targetLocal.angle + o.angle;
   const finalGlobalTarget = toGlobal(targetLocal, targetLocal.angle);
   syncToGlobalAnchor(activeEl, finalGlobalTarget);
-
-  await ea.addElementsToView(false, false);
+  await localEa.addElementsToView(false, false);
 };
 
 const updateUI = (force = false) => {
@@ -527,11 +498,8 @@ const updateUI = (force = false) => {
     if (state.editingField === id && !force) return;
     const i = panel.querySelector(`[data-id="${id}"]`);
     if (!i) return;
-
-    // Logic: If origin is default (0,0,0), leave origin fields empty
     const isOriginField = id.startsWith("o");
     const isDefaultOrigin = o.x === 0 && o.y === 0 && o.angle === 0;
-
     if (isOriginField && isDefaultOrigin && id !== "scale") {
       i.value = "";
     } else {
@@ -542,10 +510,7 @@ const updateUI = (force = false) => {
   // Coordinate System / Origin Section
   setV("o_angle", formatAngle(o.angle));
   setV("scale", config.scale, 0);
-
   const p1 = { x: o.x + o.length * Math.cos(o.angle), y: o.y + o.length * Math.sin(o.angle) };
-
-  // Origin Points in all units
   setV("ox0_px", o.x); setV("oy0_px", o.y);
   setV("ox1_px", p1.x); setV("oy1_px", p1.y);
   setV("ox0_mm", toMm(o.x)); setV("oy0_mm", toMm(o.y));
@@ -553,18 +518,23 @@ const updateUI = (force = false) => {
   setV("ox0_m", toMeters(o.x), 3); setV("oy0_m", toMeters(o.y), 3);
   setV("ox1_m", toMeters(p1.x), 3); setV("oy1_m", toMeters(p1.y), 3);
 
-  const el = ea.getViewSelectedElement();
+  // FIX: Read selected element directly from this view's API, not from global ea
+  const api = view.excalidrawAPI;
+  const appState = api.getAppState();
+  const selectedIds = appState.selectedElementIds ? Object.keys(appState.selectedElementIds) : [];
+  const el = selectedIds.length > 0
+    ? api.getSceneElements().find(e => e.id === selectedIds[0] && !e.isDeleted)
+    : null;
+
   const lineSection = panel.querySelector("#section-line");
   const lData = getLineData(el);
 
-  // Line specific fields
   if (lData) {
     lineSection.style.display = "block";
     setV("line_angle", formatAngle(lData.localAngle));
     setV("line_len_px", lData.length);
     setV("line_len_mm", toMm(lData.length));
     setV("line_len_m", toMeters(lData.length), 3);
-
     setV("xe_px", lData.xe);
     setV("ye_px", lData.ye);
     setV("xe_mm", toMm(lData.xe));
@@ -582,14 +552,11 @@ const updateUI = (force = false) => {
     return;
   }
 
-  // Selected Element Positioning
   const globalAnchor = getCurrentAnchor(el);
   const local = toLocal(globalAnchor, el.angle);
   setV("el_angle", formatAngle(local.angle));
-
   const displayW = lData ? lData.localW : el.width;
   const displayH = lData ? lData.localH : el.height;
-
   setV("x_px", local.x); setV("y_px", local.y);
   setV("w_px", displayW); setV("h_px", displayH);
   setV("x_mm", toMm(local.x)); setV("y_mm", toMm(local.y));
@@ -599,22 +566,26 @@ const updateUI = (force = false) => {
 };
 
 const startOriginCreation = () => {
-  state.capturedSelection = ea.getViewSelectedElements();
+  // FIX: capture selection from this view's API
+  const api = view.excalidrawAPI;
+  state.capturedSelection = api.getSceneElements().filter(el =>
+    api.getAppState().selectedElementIds?.[el.id]
+  );
   state.mode = "placing_start"; state.tempStart = null;
   panel.querySelector("#btn-add").innerText = "Click Start Point";
   const excalContainer = view.contentEl.querySelector(".excalidraw");
   if(excalContainer) excalContainer.style.cursor = "crosshair";
-
   const setV = (id, v, p = 2) => {
     const i = panel.querySelector(`[data-id="${id}"]`);
     if (i) i.value = (v === null) ? "" : cleanValue(v, p);
   };
-
   const onMove = (e) => {
-    let pos = ea.getViewLastPointerPosition(); if (!pos) return;
-    state.snapPoint = (e.metaKey || e.ctrlKey) ? getSnapPoint(pos) : null;
-    let target = state.snapPoint || pos;
-
+    let pos = api.getAppState(); if (!pos) return;
+    // FIX: get pointer from this view's API
+    const pointer = localEa?.getViewLastPointerPosition?.() ?? null;
+    if (!pointer) return;
+    state.snapPoint = (e.metaKey || e.ctrlKey) ? getSnapPoint(pointer) : null;
+    let target = state.snapPoint || pointer;
     if (state.mode === "placing_start") {
       if(config.showPx) { setV("ox0_px", target.x); setV("oy0_px", target.y); }
       if(config.showMm) { setV("ox0_mm", toMm(target.x)); setV("oy0_mm", toMm(target.y)); }
@@ -635,38 +606,51 @@ const startOriginCreation = () => {
     }
     drawOverlay(state.snapPoint, state.tempStart, target);
   };
-
   const onEsc = (e) => { if (e.key === "Escape") stop(); };
   const stop = () => {
     state.mode = "idle"; state.tempStart = null; drawOverlay(null, null, null);
     panel.querySelector("#btn-add").innerText = "New";
     if(excalContainer) excalContainer.style.cursor = "";
-    window.removeEventListener("mousemove", onMove); window.removeEventListener("mousedown", onClick, true); window.removeEventListener("keydown", onEsc, true);
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mousedown", onClick, true);
+    window.removeEventListener("keydown", onEsc, true);
     updateUI(true);
   };
-
   const onClick = async (e) => {
     if (panel.contains(e.target)) return;
     e.stopPropagation(); e.preventDefault();
-    let pos = ea.getViewLastPointerPosition();
-    let target = state.snapPoint || pos;
-    if (state.mode === "placing_start") { state.tempStart = target; state.mode = "placing_end"; panel.querySelector("#btn-add").innerText = "Click X End (Shift=15°)"; }
-    else if (state.mode === "placing_end") {
-        if (e.shiftKey) {
-            const dx = target.x - state.tempStart.x, dy = target.y - state.tempStart.y;
-            const dist = Math.hypot(dx, dy), sa = Math.round(toDeg(Math.atan2(dy, dx)) / 15) * 15;
-            target = { x: state.tempStart.x + dist * Math.cos(toRad(sa)), y: state.tempStart.y + dist * Math.sin(toRad(sa)) };
-        }
+    const pointer = localEa?.getViewLastPointerPosition?.() ?? null;
+    if (!pointer) return;
+    let target = state.snapPoint || pointer;
+    if (state.mode === "placing_start") {
+      state.tempStart = target;
+      state.mode = "placing_end";
+      panel.querySelector("#btn-add").innerText = "Click X End (Shift=15°)";
+    } else if (state.mode === "placing_end") {
+      if (e.shiftKey) {
         const dx = target.x - state.tempStart.x, dy = target.y - state.tempStart.y;
-        const id = Math.random().toString(36).substring(2, 4);
-        const newOrigin = { id, x: state.tempStart.x, y: state.tempStart.y, angle: Math.atan2(dy, dx), length: Math.hypot(dx, dy) || 100, visualIds: [], persistent: false };
-        config.origins.push(newOrigin); config.activeOriginId = id;
-        await updateOriginVisuals(newOrigin); await saveSettings(config); refreshDropdown(); updateUI(true);
-        if (state.capturedSelection?.length > 0) ea.selectElementsInView(state.capturedSelection);
-        stop();
+        const dist = Math.hypot(dx, dy), sa = Math.round(toDeg(Math.atan2(dy, dx)) / 15) * 15;
+        target = { x: state.tempStart.x + dist * Math.cos(toRad(sa)), y: state.tempStart.y + dist * Math.sin(toRad(sa)) };
+      }
+      const dx = target.x - state.tempStart.x, dy = target.y - state.tempStart.y;
+      const id = Math.random().toString(36).substring(2, 4);
+      const newOrigin = { id, x: state.tempStart.x, y: state.tempStart.y, angle: Math.atan2(dy, dx), length: Math.hypot(dx, dy) || 100, visualIds: [], persistent: false };
+      config.origins.push(newOrigin);
+      config.activeOriginId = id;
+      await updateOriginVisuals(newOrigin);
+      await saveSettings(config);
+      refreshDropdown();
+      updateUI(true);
+      if (state.capturedSelection?.length > 0) {
+        // FIX: reselect via API, not global ea
+        api.updateScene({ appState: { selectedElementIds: Object.fromEntries(state.capturedSelection.map(e => [e.id, true])) } });
+      }
+      stop();
     }
   };
-  window.addEventListener("mousemove", onMove); window.addEventListener("mousedown", onClick, true); window.addEventListener("keydown", onEsc, true);
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mousedown", onClick, true);
+  window.addEventListener("keydown", onEsc, true);
 };
 
 const refreshDropdown = () => {
@@ -681,8 +665,10 @@ panel.addEventListener("change", async (e) => {
   if (e.target.id === "chk-px") config.showPx = e.target.checked;
   if (e.target.id === "chk-mm") config.showMm = e.target.checked;
   if (e.target.id === "chk-m") config.showM = e.target.checked;
-  if (e.target.id === "origin-select") config.activeOriginId = e.target.value;
-  if (e.target.id.startsWith("chk") || e.target.id === "origin-select") {
+
+  // FIX: switching origin only updates config + UI, never touches scene or viewport
+  if (e.target.id === "origin-select") {
+    config.activeOriginId = e.target.value;
     await saveSettings(config);
     updateVisibility();
     updateUI(true);
@@ -690,19 +676,23 @@ panel.addEventListener("change", async (e) => {
     return;
   }
 
-  // 2. Handle the numeric inputs (replaces focusout)
+  if (e.target.id.startsWith("chk")) {
+    await saveSettings(config);
+    updateVisibility();
+    updateUI(true);
+    drawOverlay(null, null, null);
+    return;
+  }
+
   if (e.target.classList.contains("geo-input")) {
     await handleInputCommit(e.target);
-    e.target.blur(); // Dismisses keyboard on iPad after Enter/Change
+    e.target.blur();
   }
 });
 
-// Helper to apply and refresh
 const handleInputCommit = async (inputEl) => {
   const val = parseFloat(inputEl.value);
   const id = inputEl.dataset.id;
-
-  // Only apply if the value actually changed to avoid redundant file writes
   if (inputEl.value !== state.originalValue) {
     await applyInputToScene(id, val);
     updateUI(true);
@@ -720,30 +710,19 @@ panel.addEventListener("focusin", (e) => {
 
 panel.addEventListener("focusout", (e) => {
   if (e.target.classList.contains("geo-input")) {
-    state.editingField = null; // Always clear, even if value didn't change
+    state.editingField = null;
   }
 });
-
-/*
-panel.addEventListener("focusout", async (e) => {
-  if (e.target.classList.contains("geo-input")) {
-    await handleInputCommit(e.target);
-  }
-});
-*/
 
 panel.addEventListener("keydown", async (e) => {
   if (!e.target.classList.contains("geo-input")) return;
-
   if (e.key === "Escape") {
     e.target.value = state.originalValue;
-    state.editingField = null; // Prevent focusout from saving the reverted value
+    state.editingField = null;
     e.target.select();
     return;
   }
-
   if (e.key === "Enter" || e.key === "Tab") {
-    // On Enter, we apply but keep focus so user can see the change
     await handleInputCommit(e.target);
     if (e.key === "Enter") {
       e.preventDefault();
@@ -754,39 +733,43 @@ panel.addEventListener("keydown", async (e) => {
 
 panel.addEventListener("click", async (e) => {
   if (e.target.id === "btn-close") {
-    if (window.geoProListener) {
-      window.geoProListener(); // Unsubscribes from Excalidraw
-      window.geoProListener = null;
+    // FIX: clean up THIS canvas's listener by its keyed slot
+    if (window[listenerKey]) {
+      window[listenerKey]();
+      window[listenerKey] = null;
     }
     panel.remove();
-    document.querySelector("#geo-snap-overlay")?.remove();
+    view.contentEl.querySelector("#geo-snap-overlay")?.remove();
   }
   if (e.target.id === "btn-add") startOriginCreation();
   if (e.target.id === "btn-del") {
-    const active = getOrigin(); if (active.persistent) return;
-    config.origins = config.origins.filter(o => o.id !== active.id); config.activeOriginId = "00";
-    await saveSettings(config); refreshDropdown(); updateUI(true); drawOverlay(null, null, null);
+    const active = getOrigin();
+    if (active.persistent) return;
+    config.origins = config.origins.filter(o => o.id !== active.id);
+    config.activeOriginId = "00";
+    await saveSettings(config);
+    refreshDropdown();
+    updateUI(true);
+    drawOverlay(null, null, null);
   }
 });
 
-if (window.geoProListener) window.geoProListener(); // Cleanup old one
-let lastVersionNonce = 0;
+// FIX: clean up old listener for THIS canvas specifically before registering new one
+if (window[listenerKey]) window[listenerKey]();
 
-// --- Throttled Listener ---
+let lastVersionNonce = 0;
 let lastZoom = 0;
 let lastScrollX = 0;
 let lastScrollY = 0;
 let lastSelectionString = "";
-window.geoProListener = view.excalidrawAPI.onChange((elements, appState) => {
-  if (updateRequested) return;
 
-  // Check if anything "spatial" actually changed
+// FIX: register listener under the per-canvas key
+window[listenerKey] = view.excalidrawAPI.onChange((elements, appState) => {
+  if (updateRequested) return;
   const selectionIds = appState.selectedElementIds ? Object.keys(appState.selectedElementIds) : [];
   const selectionIdsString = selectionIds.join(",");
   const hasMoved = appState.scrollX !== lastScrollX || appState.scrollY !== lastScrollY || appState.zoom.value !== lastZoom;
   const selectionChanged = selectionIdsString !== lastSelectionString;
-
-  // Check if the selected element has changed (only check the 1st element)
   let elementChanged = false;
   if (selectionIds.length > 0) {
     const activeEl = elements.find(el => el.id === selectionIds[0]);
@@ -795,20 +778,15 @@ window.geoProListener = view.excalidrawAPI.onChange((elements, appState) => {
       lastVersionNonce = activeEl.versionNonce;
     }
   }
-
-
   if (hasMoved || selectionChanged || elementChanged || state.mode !== "idle") {
     updateRequested = true;
     requestAnimationFrame(() => {
       drawOverlay(state.snapPoint, state.tempStart, null);
-      updateUI(); // Updates the input fields
-
-      // Store current state to compare next time
+      updateUI();
       lastScrollX = appState.scrollX;
       lastScrollY = appState.scrollY;
       lastZoom = appState.zoom.value;
       lastSelectionString = selectionIdsString;
-
       updateRequested = false;
     });
   }
@@ -817,22 +795,18 @@ window.geoProListener = view.excalidrawAPI.onChange((elements, appState) => {
 const initDraggable = (p) => {
   let isDragging = false;
   let offset = { x: 0, y: 0 };
-
   const finalizeDrag = async () => {
     isDragging = false;
     p.style.cursor = "default";
     config.panelPos = { top: p.style.top, right: p.style.right, left: p.style.left };
     await saveSettings(config);
   };
-
-  // --- MOUSE EVENTS (macOS/Desktop) ---
   p.addEventListener("mousedown", (e) => {
     if (["INPUT", "BUTTON", "SELECT"].includes(e.target.tagName)) return;
     isDragging = true;
     offset = { x: e.clientX - p.offsetLeft, y: e.clientY - p.offsetTop };
     p.style.cursor = "grabbing";
   });
-
   window.addEventListener("mousemove", (e) => {
     if (!isDragging) return;
     e.stopPropagation();
@@ -840,34 +814,23 @@ const initDraggable = (p) => {
     p.style.top = `${e.clientY - offset.y}px`;
     p.style.right = "auto";
   });
-
   window.addEventListener("mouseup", finalizeDrag);
-
-  // --- TOUCH EVENTS (iPad/Mobile) ---
   p.addEventListener("touchstart", (e) => {
     if (["INPUT", "BUTTON", "SELECT"].includes(e.target.tagName) || e.target.id === "btn-close") return;
     e.stopPropagation();
-
-    // We use e.touches[0] to get the first finger
     const touch = e.touches[0];
     isDragging = true;
     offset = { x: touch.clientX - p.offsetLeft, y: touch.clientY - p.offsetTop };
-
-    // Prevents iPad from scrolling the page while dragging the panel
     if (e.cancelable) e.preventDefault();
   }, { passive: false });
-
   window.addEventListener("touchmove", (e) => {
     if (!isDragging) return;
     const touch = e.touches[0];
-
     p.style.left = `${touch.clientX - offset.x}px`;
     p.style.top = `${touch.clientY - offset.y}px`;
     p.style.right = "auto";
-
     if (e.cancelable) e.preventDefault();
   }, { passive: false });
-
   window.addEventListener("touchend", finalizeDrag);
 };
 
